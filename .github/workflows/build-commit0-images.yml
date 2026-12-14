@@ -27,7 +27,10 @@ on:
         required: false
         type: string
         default: ''
-  pull_request_target:
+  # Plain pull_request: GitHub blocks pull_request_target in public repositories
+  # by default since 2026-12-02. A label on a same-repository PR gets a token
+  # with the permissions below; a fork PR gets a read-only one and can't push.
+  pull_request:
     types: [labeled]
   workflow_dispatch:
     inputs:
@@ -105,7 +108,7 @@ jobs:
   build-and-push:
     if: >
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request_target' && github.event.label.name == 'build-commit0')
+      (github.event_name == 'pull_request' && github.event.label.name == 'build-commit0')
 
     timeout-minutes: 600  # 10h — matches the old orchestrate_eval.py polling bound in the evaluation repo
 

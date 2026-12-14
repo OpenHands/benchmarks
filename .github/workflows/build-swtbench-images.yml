@@ -27,7 +27,10 @@ on:
         required: false
         type: string
         default: ''
-  pull_request_target:
+  # Plain pull_request: GitHub blocks pull_request_target in public repositories
+  # by default since 2026-12-02. A label on a same-repository PR gets a token
+  # with the permissions below; a fork PR gets a read-only one and can't push.
+  pull_request:
     types: [labeled]
   workflow_dispatch:
     inputs:
@@ -99,7 +102,7 @@ jobs:
   build-and-push:
     if: >
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request_target' &&
+      (github.event_name == 'pull_request' &&
        github.event.label.name == 'build-swt-bench')
     # 10h matches the old orchestrate_eval.py polling bound in the evaluation repo.
     # See #527 for context on past timeout experiments; if large benchmark builds
@@ -114,7 +117,7 @@ jobs:
       issues: write
 
     # Resolve inputs with fallback defaults so both workflow_dispatch and
-    # pull_request_target triggers work without a separate override step.
+    # pull_request triggers work without a separate override step.
     # INSTANCE_IDS/SELECT_FILE must be initialized for set -euo pipefail.
     env:
       DATASET: ${{ inputs.dataset || 'eth-sri/SWT-bench_Verified_bm25_27k_zsp' }}
