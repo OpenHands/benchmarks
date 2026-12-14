@@ -1,7 +1,10 @@
 name: Build Multi-SWE-Bench Images
 
 on:
-  pull_request_target:
+  # Plain pull_request: GitHub blocks pull_request_target in public repositories
+  # by default since 2026-12-02. A label on a same-repository PR gets a token
+  # with the permissions below; a fork PR gets a read-only one and can't push.
+  pull_request:
     types: [labeled]
   workflow_dispatch:
     inputs:
@@ -83,7 +86,7 @@ jobs:
   build-and-push:
     if: >
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request_target' &&
+      (github.event_name == 'pull_request' &&
        (github.event.label.name == 'build-multiswebench' ||
         github.event.label.name == 'build-multiswebench-50' ||
         github.event.label.name == 'build-multiswebench-200'))
@@ -136,7 +139,7 @@ jobs:
 
       # Set N_LIMIT based on the label that triggered the workflow
       - name: Set N_LIMIT based on label
-        if: ${{ github.event_name == 'pull_request_target' }}
+        if: ${{ github.event_name == 'pull_request' }}
         run: |
           LABEL_NAME="${{ github.event.label.name }}"
           if [ "$LABEL_NAME" = "build-multiswebench-50" ]; then
