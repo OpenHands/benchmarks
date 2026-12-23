@@ -178,6 +178,77 @@ def find_output_files(directory: Path) -> Tuple[Optional[Path], List[Path]]:
     return output_file, critic_files
 
 
+def _consistent_attempts(entries: list[Optional[Dict]]) -> bool:
+    """A retried task is one output with a contiguous, zero-based retry list."""
+    seen: set[tuple[str, int]] = set()
+    routes: set[tuple[str, str, str, str]] = set()
+    for entry in entries:
+        if not entry:
+            return False
+        group = entry["test_result"]["proxy_attempts"]
+        first = group[0]
+        instance = entry.get("instance_id")
+        critic = first.get("critic_attempt")
+        if not isinstance(instance, str) or not instance or type(critic) is not int:
+            return False
+        identity = (instance, critic)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        for index, attempt in enumerate(group):
+            if (
+                (attempt.get("instance"), attempt.get("critic_attempt")) != identity
+                or attempt.get("retry") != index
+                or not attempt.get("requests")
+            ):
+                return False
+            for row in attempt["requests"]:
+                route = (
+                    attempt.get("run"),
+                    attempt.get("harness"),
+                    row.get("model"),
+                    row.get("provider"),
+                )
+                if not all(isinstance(value, str) and value for value in route):
+                    return False
+                routes.add(route)
+    return len(routes) == 1
+
+
+def proxy_request_summary(entries: list[Optional[Dict]]) -> Dict:
+    """Do not rank harnesses by partial spend, or count SDK events as calls."""
+    groups = [
+        ((entry or {}).get("test_result") or {}).get("proxy_attempts")
+        for entry in entries
+    ]
+    if not any(group is not None for group in groups):
+        return {}
+    attempts = [attempt for group in groups if group for attempt in group]
+    missing = sum(not group for group in groups)
+    incomplete = sum(a["state"] != "complete" for a in attempts)
+    result = {
+        "attempts": len(attempts),
+        "incomplete_attempts": incomplete,
+        "missing_outputs": missing,
+        "proxy_requests": None,
+        "proxy_attempt_spend": None,
+        "cache_hit_rate": None,
+    }
+    if incomplete or missing:
+        return result
+    if not _consistent_attempts(entries):
+        return {**result, "inconsistent_attribution": True}
+    rows = [row for attempt in attempts for row in attempt["requests"]]
+    inputs = sum(row["input_tokens"] for row in rows)
+    cached = sum(row["cache_read_tokens"] for row in rows)
+    return {
+        **result,
+        "proxy_requests": len(rows),
+        "proxy_attempt_spend": sum(a["spend"] for a in attempts),
+        "cache_hit_rate": cached / inputs if inputs else None,
+    }
+
+
 def calculate_costs(directory_path: str) -> None:
     """Calculate and report costs for all JSONL files in the directory."""
     directory = Path(directory_path)
@@ -215,12 +286,16 @@ def calculate_costs(directory_path: str) -> None:
     main_zero_proxy_count: int = 0
     main_total_duration: Optional[float] = None
 
+    telemetry_entries: list[Optional[Dict]] = []
+
     # Process main output file
     if output_file:
         print("\nSelected instance in Main output.jsonl only:")
         print(f"  {output_file.name}")
 
         jsonl_data = read_jsonl_file(output_file)
+        if not critic_files:
+            telemetry_entries.extend(jsonl_data)
         cost = extract_accumulated_cost(jsonl_data)
         proxy_cost, zero_proxy_count = extract_proxy_cost(jsonl_data)
         time_stats = calculate_time_statistics(jsonl_data)
@@ -264,6 +339,9 @@ def calculate_costs(directory_path: str) -> None:
             print(f"  {critic_file.name}")
 
             jsonl_data = read_jsonl_file(critic_file)
+            # An empty or unreadable attempt file must not make the remaining
+            # files look like a complete, cheaper evaluation.
+            telemetry_entries.extend(jsonl_data or [None])
             cost = extract_accumulated_cost(jsonl_data)
             proxy_cost, zero_proxy_count = extract_proxy_cost(jsonl_data)
             time_stats = calculate_time_statistics(jsonl_data)
@@ -342,6 +420,11 @@ def calculate_costs(directory_path: str) -> None:
     if critic_files:
         proxy_cost_summary["sum_critic_files_proxy_cost"] = critic_total_proxy_cost
 
+    telemetry = proxy_request_summary(telemetry_entries)
+    if telemetry:
+        summary.update(telemetry)
+        count = telemetry["proxy_requests"]
+        print("  Proxy requests:", count if count is not None else "incomplete")
     report_data["summary"] = summary
     report_data["proxy_cost_summary"] = proxy_cost_summary
 

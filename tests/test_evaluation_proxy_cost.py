@@ -207,3 +207,141 @@ def test_proxy_cost_retry_uses_full_backoff_when_spend_never_appears(tmp_path):
     assert result_output.test_result["proxy_cost"] == 0.0
     assert mock_get_key_spend.call_count == 5
     assert mock_sleep.call_args_list == [call(2), call(4), call(8), call(16)]
+
+
+def test_proxy_telemetry_retains_failed_attempt_before_delete(tmp_path, monkeypatch):
+    import os
+
+    instance = EvalInstance(id="retry-me", data={})
+    evaluator = _build_evaluator(instance, tmp_path)
+    evaluator.metadata.max_retries = 1
+    order = []
+    monkeypatch.setenv("UNIQUE_EVAL_NAME", "test-run")
+    monkeypatch.setenv("EVAL_PROXY_MODEL", "model-a")
+    monkeypatch.setenv("EVAL_PROXY_PROVIDER", "provider-a")
+
+    def capture(key, run, task, harness, critic, retry, duration):
+        assert (run, task, harness, critic, duration >= 0) == (
+            os.environ["UNIQUE_EVAL_NAME"],
+            instance.id,
+            "default",
+            1,
+            True,
+        )
+        order.append(("capture", key))
+        return {"retry": retry, "spend": [3, 7][retry], "state": "complete"}
+
+    with (
+        patch("benchmarks.utils.evaluation.create_virtual_key", side_effect=["a", "b"]),
+        patch(
+            "benchmarks.utils.evaluation.delete_key",
+            side_effect=lambda k: order.append(("delete", k)),
+        ),
+        patch("benchmarks.utils.evaluation.get_key_spend", return_value=7),
+        patch(
+            "benchmarks.utils.evaluation.capture_proxy_attempt",
+            side_effect=capture,
+            create=True,
+        ),
+        patch.object(
+            type(evaluator),
+            "evaluate_instance",
+            side_effect=[RuntimeError("retry"), _make_output(instance)],
+        ),
+    ):
+        _, output = evaluator._process_one_sync(instance, critic_attempt=1)
+
+    assert order == [
+        ("capture", "a"),
+        ("delete", "a"),
+        ("capture", "b"),
+        ("delete", "b"),
+    ]
+    assert [a["spend"] for a in output.test_result["proxy_attempts"]] == [3, 7]
+    assert output.test_result["proxy_cost"] == 7
+
+
+def test_final_failure_has_reconciled_proxy_rows(tmp_path, monkeypatch):
+    import hashlib
+
+    from benchmarks.utils.report_costs import calculate_costs
+
+    instance = EvalInstance(id="final", data={})
+    evaluator = _build_evaluator(
+        instance, tmp_path, evaluate_side_effect=RuntimeError("failed")
+    )
+    monkeypatch.setenv("EVAL_PROXY_MODEL", "model-a")
+    monkeypatch.setenv("EVAL_PROXY_PROVIDER", "provider-a")
+    monkeypatch.setenv("UNIQUE_EVAL_NAME", "run")
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_API_MASTER_KEY", "synthetic")
+    digest = hashlib.sha256(b"synthetic-attempt").hexdigest()
+    response = Mock()
+    response.json.return_value = {
+        "total": 1,
+        "page": 1,
+        "total_pages": 1,
+        "data": [
+            {
+                "request_id": "id",
+                "api_key": digest,
+                "model": "model-a",
+                "custom_llm_provider": "provider-a",
+                "spend": 1.25,
+                "status": "failure",
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "metadata": {"usage_object": {"cache_read_input_tokens": 0}},
+                "startTime": "2026-01-01T00:00:00Z",
+                "endTime": "2026-01-01T00:00:01Z",
+                "messages": "PRIVATE",
+            }
+        ],
+    }
+    with (
+        patch(
+            "benchmarks.utils.evaluation.create_virtual_key",
+            return_value="synthetic-attempt",
+        ),
+        patch("benchmarks.utils.evaluation.delete_key") as delete,
+        patch("benchmarks.utils.evaluation.get_key_spend", return_value=1.25),
+        patch("benchmarks.utils.proxy_telemetry.get_key_spend", return_value=1.25),
+        patch("benchmarks.utils.proxy_telemetry.sleep"),
+        patch("benchmarks.utils.litellm_proxy.httpx.get", return_value=response) as get,
+    ):
+        _, output = evaluator._process_one_sync(instance, critic_attempt=2)
+    delete.assert_called_once_with("synthetic-attempt")
+    assert get.call_count == 2
+    assert get.call_args.kwargs["params"]["api_key"] == digest
+    assert get.call_args.args[0].endswith("/spend/logs/v2")
+    assert output.error
+    attempt = output.test_result["proxy_attempts"][0]
+    assert attempt["requests"][0]["status"] == "failure"
+    assert attempt["critic_attempt"] == 2
+    assert attempt["duration_seconds"] >= 0
+    assert "PRIVATE" not in output.model_dump_json()
+    (tmp_path / "output.critic_attempt_2.jsonl").write_text(
+        output.model_dump_json() + "\n"
+    )
+    calculate_costs(str(tmp_path))
+    summary = json.loads((tmp_path / "cost_report.jsonl").read_text())["summary"]
+    assert summary["proxy_attempt_spend"] == 1.25
+    assert summary["proxy_requests"] == 1
+
+
+def test_measurement_failure_never_skips_cleanup(tmp_path):
+    instance = EvalInstance(id="cleanup", data={})
+    evaluator = _build_evaluator(instance, tmp_path)
+    with (
+        patch("benchmarks.utils.evaluation.create_virtual_key", return_value="fake"),
+        patch("benchmarks.utils.evaluation.delete_key") as delete,
+        patch("benchmarks.utils.evaluation.get_key_spend", return_value=0.25),
+        patch(
+            "benchmarks.utils.evaluation.capture_proxy_attempt",
+            side_effect=RuntimeError("offline"),
+        ),
+    ):
+        _, output = evaluator._process_one_sync(instance, critic_attempt=1)
+    delete.assert_called_once_with("fake")
+    assert output.error is None
+    assert output.test_result["proxy_attempts"][0]["state"] == "incomplete"

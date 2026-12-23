@@ -46,6 +46,7 @@ from benchmarks.utils.models import (
     EvalOutput,
     RemoteRuntimeAllocation,
 )
+from benchmarks.utils.proxy_telemetry import capture as capture_proxy_attempt
 from openhands.sdk import (
     ConversationStats,
     __version__ as openhands_sdk_version,
@@ -992,6 +993,7 @@ class Evaluation(ABC, BaseModel):
                 runtime_failure_count = 0
                 max_retries = self.metadata.max_retries
                 runtime_runs: list[RemoteRuntimeAllocation] = []
+                attempts: list[dict[str, Any]] = []
 
                 # max_retries is the number of *additional* attempts after the
                 # first, so total attempts = max_retries + 1 (retry_count 0..N).
@@ -1007,8 +1009,11 @@ class Evaluation(ABC, BaseModel):
                         max_retries=max_retries,
                         runtime_failure_count=runtime_failure_count,
                         runtime_runs=runtime_runs,
+                        attempts=attempts,
                     )
                     if out is not None:
+                        if attempts:
+                            out.test_result["proxy_attempts"] = attempts
                         return instance, out
 
                     # _execute_single_attempt returns (None, category) on
@@ -1035,6 +1040,7 @@ class Evaluation(ABC, BaseModel):
         max_retries: int,
         runtime_failure_count: int,
         runtime_runs: list[RemoteRuntimeAllocation],
+        attempts: list[dict[str, Any]] | None = None,
     ) -> tuple[EvalOutput | None, FailureCategory | None]:
         """Execute one attempt with proper span and workspace lifecycle.
 
@@ -1052,6 +1058,8 @@ class Evaluation(ABC, BaseModel):
         workspace = None
         exec_span = None
         virtual_key: str | None = None
+        run_id = os.getenv("UNIQUE_EVAL_NAME")
+        started = time.monotonic()
         conversation_archive_path: Path | None = None
         try:
             # Serialize span context and inject via environment variable so
@@ -1077,7 +1085,6 @@ class Evaluation(ABC, BaseModel):
             # Create a per-instance LiteLLM virtual key for exact cost tracking.
             # The key is stored in thread-local so build_acp_agent() can inject
             # it into the ACP subprocess env. No-op when LITELLM_MASTER_KEY unset.
-            run_id = os.getenv("UNIQUE_EVAL_NAME")
             virtual_key = create_virtual_key(instance.id, run_id=run_id)
             set_current_virtual_key(virtual_key)
 
@@ -1214,7 +1221,23 @@ class Evaluation(ABC, BaseModel):
                 return error_output, None
             return None, failure_category
         finally:
-            # Clean up the per-instance virtual key and thread-local.
+            # Retain failed retries too. Each attempt has its own ephemeral key.
+            if attempts is not None:
+                try:
+                    attempt = capture_proxy_attempt(
+                        virtual_key,
+                        run_id,
+                        instance.id,
+                        self.metadata.agent_type,
+                        critic_attempt,
+                        retry_count,
+                        time.monotonic() - started,
+                    )
+                except Exception:
+                    # An optional measurement must not prevent teardown.
+                    attempt = {"state": "incomplete", "retry": retry_count}
+                if attempt is not None:
+                    attempts.append(attempt)
             if virtual_key is not None:
                 delete_key(virtual_key)
             set_current_virtual_key(None)
