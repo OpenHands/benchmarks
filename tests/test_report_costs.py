@@ -81,15 +81,31 @@ def test_calculate_costs_writes_top_level_proxy_cost_summary(tmp_path):
 
 
 def test_report_counts_retries_once_and_declines_partial_totals(tmp_path):
-    def attempt(spend):
+    def attempt(spend, retry):
         return {
             "state": "complete",
+            "instance": "a",
+            "run": "run",
+            "harness": "default",
+            "critic_attempt": 1,
+            "retry": retry,
             "spend": spend,
-            "requests": [{"input_tokens": 10, "cache_read_tokens": 4}],
+            "requests": [
+                {
+                    "model": "m",
+                    "provider": "test",
+                    "input_tokens": 10,
+                    "cache_read_tokens": 4,
+                }
+            ],
         }
 
     entry = {
-        "test_result": {"proxy_cost": 7, "proxy_attempts": [attempt(3), attempt(7)]}
+        "instance_id": "a",
+        "test_result": {
+            "proxy_cost": 7,
+            "proxy_attempts": [attempt(3, 0), attempt(7, 1)],
+        },
     }
     main = tmp_path / "output.jsonl"
     critic = tmp_path / "output.critic_attempt_1.jsonl"
@@ -114,3 +130,50 @@ def test_report_counts_retries_once_and_declines_partial_totals(tmp_path):
         + "\n"
     )
     assert report()["summary"]["proxy_attempt_spend"] is None
+
+
+def test_retry_attribution_survives_resume(tmp_path):
+    def entry(instance, retry=0, model="m", harness="default", critic=1):
+        return {
+            "instance_id": instance,
+            "test_result": {
+                "proxy_attempts": [
+                    {
+                        "state": "complete",
+                        "run": "run1",
+                        "instance": instance,
+                        "harness": harness,
+                        "critic_attempt": critic,
+                        "retry": retry,
+                        "spend": 3,
+                        "requests": [
+                            {
+                                "model": model,
+                                "provider": "test",
+                                "input_tokens": 4,
+                                "cache_read_tokens": 1,
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+
+    def report(*rows):
+        (tmp_path / "output.critic_attempt_1.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows)
+        )
+        calculate_costs(str(tmp_path))
+        return json.loads((tmp_path / "cost_report.jsonl").read_text())["summary"]
+
+    # A resumed writer may append a previous instance a second time.
+    assert report(entry("a"), entry("a"))["proxy_attempt_spend"] is None
+    assert report(entry("a", retry=1))["proxy_requests"] is None
+    assert report(entry("a"), entry("b", model="other"))["proxy_requests"] is None
+    assert report(entry("a"), entry("b", harness="other"))["proxy_requests"] is None
+    assert report(entry("a"), entry("b"))["proxy_attempt_spend"] == 6
+    second = tmp_path / "output.critic_attempt_2.jsonl"
+    second.write_text(json.dumps(entry("a", critic=2)) + "\n")
+    assert report(entry("a"))["proxy_requests"] == 2
+    second.write_text("{")
+    assert report(entry("a"))["proxy_requests"] is None
