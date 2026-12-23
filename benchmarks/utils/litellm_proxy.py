@@ -19,6 +19,8 @@ Thread-safety:
 
 import os
 import threading
+from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import httpx
 from pydantic import SecretStr
@@ -114,9 +116,32 @@ def get_key_spend(key: str) -> float | None:
         spend = resp.json()["info"]["spend"]
         logger.info("[litellm-proxy] Key spend: $%.6f", spend)
         return float(spend)
-    except Exception as e:
-        logger.warning("[litellm-proxy] Failed to query key spend: %s", e)
+    except Exception:
+        logger.warning("[litellm-proxy] Failed to query key spend")
         return None
+
+
+def get_spend_page(key_hash: str, page: int) -> dict[str, Any]:
+    """Read a page scoped to the current six-hour virtual key."""
+    config = _get_config()
+    if config is None:
+        raise RuntimeError("proxy not configured")
+    base_url, api_key = config
+    now = datetime.now(timezone.utc)
+    response = httpx.get(
+        f"{base_url}/spend/logs/v2",
+        headers={"Authorization": f"Bearer {api_key}"},
+        params={
+            "api_key": key_hash,
+            "start_date": (now - timedelta(hours=7)).strftime("%Y-%m-%d %H:%M:%S"),
+            "end_date": (now + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"),
+            "page": page,
+            "page_size": 100,
+        },
+        timeout=5.0,
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 def delete_key(key: str) -> None:
