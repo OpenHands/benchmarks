@@ -438,6 +438,60 @@ class TestConvertHarborToEvalOutput:
         assert entry["test_result"]["rewards"] == {"reward": 1.0}
         assert entry["test_result"]["agent_exception"] == trial_result["exception_info"]
 
+    @pytest.mark.parametrize(
+        "exception_info, error",
+        [
+            ({"exception_type": "ApiRateLimitError"}, "ApiRateLimitError"),
+            # A multi-step trial records its exceptions on the step.
+            (None, "Harbor recorded no valid reward"),
+        ],
+    )
+    def test_reward_that_harbor_marks_invalid_is_an_error(
+        self, tmp_path: Path, exception_info: dict | None, error: str
+    ) -> None:
+        """Harbor grades a rate-limited trial but does not count its reward."""
+        trial_result = {
+            "task_name": "rate-limited-task",
+            "trial_name": "rate-limited-task__abc",
+            "agent_result": {},
+            "verifier_result": {"rewards": {"reward": 1.0}},
+            "reward_valid": False,
+            "exception_info": exception_info,
+        }
+        harbor_dir = self._create_harbor_structure(
+            tmp_path, [("rate-limited-task__abc", trial_result)]
+        )
+        output_file = tmp_path / "output.jsonl"
+
+        convert_harbor_to_eval_output(harbor_dir, output_file)
+
+        entry = json.loads(output_file.read_text())
+        assert error in entry["error"]
+        assert entry["test_result"] == {}
+        assert completed_harbor_task_ids(harbor_dir) == set()
+
+    def test_null_agent_result_is_converted(self, tmp_path: Path) -> None:
+        """Harbor writes null when the agent stopped before it reported anything."""
+        trial_result = {
+            "task_name": "early-timeout",
+            "trial_name": "early-timeout__abc",
+            "agent_result": None,
+            "verifier_result": {"rewards": {"reward": 0.0}},
+            "reward_valid": True,
+            "exception_info": {"exception_type": "AgentTimeoutError"},
+        }
+        harbor_dir = self._create_harbor_structure(
+            tmp_path, [("early-timeout__abc", trial_result)]
+        )
+        output_file = tmp_path / "output.jsonl"
+
+        convert_harbor_to_eval_output(harbor_dir, output_file)
+
+        entry = json.loads(output_file.read_text())
+        assert entry["error"] is None
+        assert entry["test_result"]["passed"] is False
+        assert entry["metrics"]["total_prompt_tokens"] == 0
+
     def test_mixed_valid_and_exception_trials(self, tmp_path: Path) -> None:
         """Test handling mix of successful and exception trials."""
         trials = [

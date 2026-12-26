@@ -220,7 +220,12 @@ def completed_harbor_task_ids(harbor_output_dir: Path) -> set[str]:
             continue
         task_name = trial.get("task_name")
         rewards = (trial.get("verifier_result") or {}).get("rewards") or {}
-        if isinstance(task_name, str) and task_name and "reward" in rewards:
+        if (
+            isinstance(task_name, str)
+            and task_name
+            and "reward" in rewards
+            and trial.get("reward_valid") is not False
+        ):
             completed.add(task_name)
     return completed
 
@@ -282,19 +287,26 @@ def convert_harbor_to_eval_output(
             # non-zero exit. In that case the verifier is authoritative: a reward
             # of 1 is a resolved task, and a reward of 0 is a completed unresolved
             # task. Only emit an incomplete error when no primary verifier reward
-            # exists (for example, setup or verifier failures).
-            if trial.get("exception_info") and not has_primary_reward:
+            # exists (for example, setup or verifier failures), or when Harbor
+            # says the reward is not valid. After a rate limit, for example, it
+            # still grades the trial but leaves the reward out of its own scores.
+            if trial.get("reward_valid") is False or (
+                trial.get("exception_info") and not has_primary_reward
+            ):
                 errors.append(
                     {
                         "instance_id": instance_id,
-                        "error": str(trial["exception_info"]),
+                        "error": str(
+                            trial.get("exception_info")
+                            or "Harbor recorded no valid reward"
+                        ),
                         "test_result": {},
                     }
                 )
                 continue
 
             passed = rewards.get("reward", 0.0) > 0
-            agent_result = trial.get("agent_result", {})
+            agent_result = trial.get("agent_result") or {}
 
             eval_entry = {
                 "instance_id": instance_id,
