@@ -143,7 +143,7 @@ def aggregate_eval_results(
       - ``test_branches``/``test_branch_errors``: per-test-branch outcomes.
 
     We treat an instance as **resolved** iff:
-      * ``error_code`` is null **and**
+      * ``error_code`` is null and ``test_branch_errors`` is empty **and**
       * every entry in ``test_results`` has ``status == "passed"``.
 
     "Almost resolved" (>=95% pass-rate, used by the upstream leaderboard) is
@@ -168,7 +168,8 @@ def aggregate_eval_results(
             continue
 
         completed_ids.add(iid)
-        if payload.get("error_code"):
+        # A test branch that failed to run leaves the top-level error_code null.
+        if payload.get("error_code") or payload.get("test_branch_errors"):
             error_ids.add(iid)
             unresolved_ids.add(iid)
             continue
