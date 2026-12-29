@@ -106,6 +106,54 @@ class TestCreateDockerWorkspace:
             )
             assert ws is sentinel
 
+    @pytest.mark.parametrize("target", ["binary", "source-minimal"])
+    @patch.dict(os.environ, {"FORCE_BUILD": "0"})
+    def test_reuses_sdk_build_until_prebuilt_image_is_available(self, target):
+        from benchmarks.utils.image_utils import create_docker_workspace
+        from openhands.workspace import DockerWorkspace
+
+        prebuilt = "localhost:5000/eval-agent-server:custom"
+        images = set()
+
+        def build(*, opts):
+            images.update(opts.all_tags)
+            return opts.all_tags
+
+        def create():
+            return create_docker_workspace(
+                agent_server_image=prebuilt,
+                base_image="base:latest",
+                build_target=target,
+                working_dir="/custom",
+                forward_env=["FOO"],
+            )
+
+        with (
+            patch(
+                "benchmarks.utils.image_utils.local_image_exists", images.__contains__
+            ),
+            patch(
+                "openhands.agent_server.docker.build.build", side_effect=build
+            ) as build_spy,
+            patch.object(DockerWorkspace, "_start_container") as start,
+        ):
+            create()
+            sdk_image = start.call_args.args[0]
+            assert sdk_image in images
+            assert prebuilt not in images
+            cached = create()
+            assert cached.working_dir == "/custom"
+            assert cached.forward_env == ["FOO"]
+            images.add(prebuilt)
+            create()
+
+        build_spy.assert_called_once()
+        assert [call.args[0] for call in start.call_args_list] == [
+            sdk_image,
+            sdk_image,
+            prebuilt,
+        ]
+
     @patch.dict(os.environ, {"FORCE_BUILD": "1"})
     @patch("benchmarks.utils.image_utils.local_image_exists", return_value=True)
     def test_force_build_skips_detection(self, mock_exists):

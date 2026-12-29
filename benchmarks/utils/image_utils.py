@@ -84,6 +84,21 @@ def local_image_exists(image: str) -> bool:
         return False
 
 
+def _local_workspace_image(
+    agent_server_image: str, base_image: str, build_target: TargetType
+) -> str | None:
+    if local_image_exists(agent_server_image):
+        return agent_server_image
+
+    # DockerDevWorkspace builds under the SDK's own tag. Keep it separate
+    # from the benchmark image, which may include additional layers.
+    from openhands.agent_server.docker.build import BuildOptions
+
+    opts = BuildOptions(base_image=base_image, target=build_target, push=False)
+    sdk_image = opts.all_tags[0]
+    return sdk_image if local_image_exists(sdk_image) else None
+
+
 def create_docker_workspace(
     agent_server_image: str,
     base_image: str,
@@ -93,31 +108,31 @@ def create_docker_workspace(
 ) -> DockerWorkspace | DockerDevWorkspace:
     """Create a Docker workspace, building the image only if not already available.
 
-    Returns DockerWorkspace when a pre-built image is found locally,
-    DockerDevWorkspace otherwise (which builds on-the-fly).
+    Prefer the benchmark image, then a previous local DockerDevWorkspace build.
+    If neither is available, DockerDevWorkspace builds on the fly.
     Set FORCE_BUILD=1 to skip auto-detection and always build.
     """
     from openhands.workspace import DockerDevWorkspace, DockerWorkspace
 
     force_build = os.getenv("FORCE_BUILD", "0").lower() in ("1", "true", "yes")
-    if not force_build and local_image_exists(agent_server_image):
-        logger.info(f"Using pre-built image {agent_server_image}")
-        return DockerWorkspace(
-            server_image=agent_server_image,
-            working_dir=working_dir,
-            forward_env=forward_env or [],
-        )
+    if force_build:
+        logger.info(f"FORCE_BUILD set, building workspace from {base_image}...")
     else:
-        if force_build:
-            logger.info(f"FORCE_BUILD set, building workspace from {base_image}...")
-        else:
-            logger.info(f"Building workspace from {base_image}...")
-        return DockerDevWorkspace(
-            base_image=base_image,
-            working_dir=working_dir,
-            target=build_target,
-            forward_env=forward_env or [],
-        )
+        image = _local_workspace_image(agent_server_image, base_image, build_target)
+        if image:
+            logger.info(f"Using local image {image}")
+            return DockerWorkspace(
+                server_image=image,
+                working_dir=working_dir,
+                forward_env=forward_env or [],
+            )
+        logger.info(f"Building workspace from {base_image}...")
+    return DockerDevWorkspace(
+        base_image=base_image,
+        working_dir=working_dir,
+        target=build_target,
+        forward_env=forward_env or [],
+    )
 
 
 def remote_image_exists(
