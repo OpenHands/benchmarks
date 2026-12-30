@@ -40,7 +40,17 @@ uv run hybridgym-funcgen-eval ./eval_outputs/.../output.jsonl --run-id my_run --
 
 ## Evaluation Criteria
 
-An instance is marked **resolved** when the generated implementation passes all tests in the RepoST eval_script. The eval_script renames the agent's function to `<name>_new_implementation` and compares its outputs against the reference implementation.
+RepoST compares the reference with `<name>_new_implementation`. The evaluator
+binds recursive calls to the generated function in a local scope. For methods
+it redirects direct references such as `self.f`, `cls.f` and `ClassName.f` to
+the generated method. Both Docker and local runs require a zero exit code and
+a per-run marker printed after the test script finishes.
+
+When comparing with older reports, re-evaluate the saved inference output.
+Earlier versions could count a recursive call into the reference or a premature
+successful exit as a pass. The two implementations still share a Python process,
+so dynamic lookups can reach the reference. Only use `--no-docker` with trusted
+code.
 
 ## References
 
