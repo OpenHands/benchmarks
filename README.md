@@ -113,6 +113,30 @@ Validate your configuration:
 uv run validate-cfg .llm_config/YOUR_CONFIG_PATH.json
 ```
 
+### Reproducing the public skill context
+
+For comparisons, set `EXTENSIONS_REF` to the same full commit SHA from
+[OpenHands/extensions](https://github.com/OpenHands/extensions) **before**
+starting each inference process. The SDK reads this setting at import time.
+Without a pin, the default `main` can change even when the benchmark and SDK
+commits stay the same.
+
+For harnesses that call `create_agent_context()`, inspect
+`metadata.public_skill_sets` in an attempt JSONL row. After aggregation,
+`metadata.json` lists the distinct sets from all attempt files, including
+failed attempts and rows carried over from a previous invocation.
+
+- `extensions_ref` is the ref supplied to the SDK. A branch or tag is not a
+  resolved commit ID. The SDK may serve a cached result.
+- `names` lists the loaded public skills in sorted order. An empty list means
+  the loader returned no skills, which can also happen on a fetch failure.
+  A missing field means no observation was recorded, as in older results or
+  harnesses that skip this loader.
+- `content_sha256` fingerprints the sorted definitions (names, descriptions,
+  content, triggers and format flags). It helps detect edits under the same
+  names without storing skill text or local paths. It does not cover external
+  resources or replace pinning the repository.
+
 ## Running Benchmarks
 
 After setting up the environment and configuring your LLM, see the individual benchmark directories for specific usage instructions:
