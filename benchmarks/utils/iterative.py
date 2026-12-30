@@ -10,12 +10,15 @@ import os
 from dataclasses import dataclass
 from typing import Set
 
+from pydantic import TypeAdapter, ValidationError
+
 from benchmarks.utils.critics import CriticBase, evaluate_output
-from benchmarks.utils.models import EvalInstanceID, EvalOutput
+from benchmarks.utils.models import EvalInstanceID, EvalOutput, PublicSkillSet
 from openhands.sdk import get_logger
 
 
 logger = get_logger(__name__)
+_skill_sets = TypeAdapter(list[PublicSkillSet])
 
 
 @dataclass
@@ -120,7 +123,7 @@ def aggregate_results(
     n_critic_runs: int,
     critic: "CriticBase",
     final_output_file: str = "output.jsonl",
-) -> None:
+) -> list[PublicSkillSet]:
     """
     Aggregate results from multiple attempts into a final output file.
 
@@ -132,11 +135,15 @@ def aggregate_results(
         n_critic_runs: Number of critic evaluation runs
         critic: Critic instance to use for evaluation
         final_output_file: Name of the final output file
+
+    Returns:
+        Distinct public skill sets from all attempts, including resumed rows.
     """
     logger.info(f"Aggregating results from {n_critic_runs} critic runs")
 
     # Dictionary to store the best candidate for each instance
     best_results: dict[EvalInstanceID, _AggregatedEntry] = {}
+    observed: set[PublicSkillSet] = set()
     # Track how many entries fell back to raw-line preservation because
     # full EvalOutput validation failed (e.g. resumed runs where the carried
     # over history references discriminated-union "kind"s not registered in
@@ -219,6 +226,26 @@ def aggregate_results(
                             raw_line=line,
                         )
 
+                    # Collect before ranking: a failed or superseded attempt
+                    # may have loaded different skills. Preserve provenance
+                    # even if a plugin needed to decode history isn't installed.
+                    if entry.output is not None:
+                        if entry.output.metadata is not None:
+                            observed.update(
+                                entry.output.metadata.public_skill_sets or ()
+                            )
+                    elif isinstance(metadata := data.get("metadata"), dict):
+                        try:
+                            observed.update(
+                                _skill_sets.validate_python(
+                                    metadata.get("public_skill_sets", [])
+                                )
+                            )
+                        except ValidationError:
+                            logger.warning(
+                                "Invalid public skill metadata for %s", instance_id
+                            )
+
                     current = best_results.get(instance_id)
                     if current is None or entry.beats(current):
                         best_results[instance_id] = entry
@@ -256,3 +283,5 @@ def aggregate_results(
     except Exception as e:
         logger.error(f"Error writing aggregated results to {final_path}: {e}")
         raise
+
+    return sorted(observed, key=lambda s: (s.extensions_ref, s.names, s.content_sha256))
