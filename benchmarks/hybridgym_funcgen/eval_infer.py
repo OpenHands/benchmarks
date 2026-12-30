@@ -11,11 +11,12 @@ Usage:
 """
 
 import argparse
+import ast
 import json
-import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -109,91 +110,104 @@ def run_test_in_container(
 # ---------------------------------------------------------------------------
 
 
-def rename_function(code: str, old_name: str, new_name: str) -> str:
-    return re.sub(rf"((?:async\s+)?def\s+){old_name}(\s*\()", rf"\1{new_name}\2", code)
+_Function = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+def _find_reference(script: ast.Module, func_name: str) -> tuple[_Function, str]:
+    """Find the definition the RepoST tests compare the candidate against."""
+    owner, _, name = func_name.rpartition(".")
+    methods: list[tuple[_Function, str]] = []
+    # Some references are defined inside a module-level "with patch(...)".
+    pending = list(script.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.With):
+            pending.extend(node.body)
+        if not owner and isinstance(node, _Function) and node.name == name:
+            return node, ""
+        if isinstance(node, ast.ClassDef) and (not owner or node.name == owner):
+            for method in node.body:
+                if isinstance(method, _Function) and method.name == name:
+                    methods.append((method, node.name))
+
+    # Some tasks use an unqualified name for a method on a mock class.
+    if len(methods) == 1:
+        return methods[0]
+    raise ValueError(f"Cannot identify reference for {func_name}")
+
+
+def _bind_method(
+    candidate: _Function, reference: _Function, owner: str, new_name: str
+) -> None:
+    """Redirect accesses on the method's receiver, not on unrelated objects."""
+    # run_infer extracts from the def line, omitting decorators.
+    if not candidate.decorator_list:
+        candidate.decorator_list = reference.decorator_list
+    receivers = {owner, "__class__"}
+    args = candidate.args.posonlyargs + candidate.args.args
+    if args and not any(
+        isinstance(d, ast.Name) and d.id == "staticmethod"
+        for d in candidate.decorator_list
+    ):
+        receivers.add(args[0].arg)
+
+    for statement in candidate.body:
+        for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Load)
+                and node.attr == candidate.name
+                and isinstance(node.value, ast.Name)
+                and node.value.id in receivers
+            ):
+                node.attr = new_name
+    candidate.name = new_name
 
 
 def construct_test_file(
     generated_function: str, eval_script: str, func_name: str
 ) -> str:
-    if "." in func_name:
-        return _construct_for_method(generated_function, eval_script, func_name)
-    return _construct_for_function(generated_function, eval_script, func_name)
-
-
-def _construct_for_function(gen: str, script: str, func_name: str) -> str:
-    new_name = f"{func_name}_new_implementation"
-    renamed = rename_function(gen, func_name, new_name)
-    lines = script.split("\n")
-    imports, rest = [], []
-    in_imports = True
-    for line in lines:
-        s = line.strip()
-        if in_imports and (
-            s.startswith("import ")
-            or s.startswith("from ")
-            or s.startswith("#")
-            or s == ""
-        ):
-            imports.append(line)
-        else:
-            in_imports = False
-            rest.append(line)
-    return "\n".join(imports) + f"\n\n{renamed}\n\n" + "\n".join(rest)
-
-
-def _construct_for_method(gen: str, script: str, func_name: str) -> str:
-    cls_name, method_name = func_name.rsplit(".", 1)
-    new_name = f"{method_name}_new_implementation"
-    renamed = re.sub(
-        rf"((?:async\s+)?def\s+){method_name}(\s*\()", rf"\1{new_name}\2", gen
-    )
-
-    # Ensure 4-space indent for class methods
-    first = renamed.split("\n")[0]
-    cur_indent = len(first) - len(first.lstrip())
-    if cur_indent != 4:
-        adjusted = []
-        for line in renamed.split("\n"):
-            if line.strip():
-                rel = (len(line) - len(line.lstrip())) - cur_indent
-                adjusted.append(" " * (4 + rel) + line.lstrip())
-            else:
-                adjusted.append(line)
-        renamed = "\n".join(adjusted)
-
-    # Find insertion point in eval_script
-    pattern = rf"((?:    @\w+.*\n)*)    def {method_name}\s*\("
-    match = re.search(pattern, script)
-    if match:
-        decorators = match.group(1)
-        if decorators.strip():
-            renamed = decorators + renamed
-        pos = match.start()
+    reference, owner = _find_reference(ast.parse(eval_script), func_name)
+    # Source extracted from a class still has its original indentation. Parse it
+    # in a suite so dedenting does not change multiline string contents.
+    source = generated_function.strip("\n")
+    if source.startswith((" ", "\t")):
+        tree = ast.parse("if True:\n" + source)
+        if len(tree.body) != 1 or not isinstance(tree.body[0], ast.If):
+            raise ValueError("Expected one indented definition")
+        body = tree.body[0].body
     else:
-        fallback = re.search(rf"    def {method_name}\s*\(", script)
-        if fallback:
-            pos = fallback.start()
-        else:
-            return _construct_for_function(gen, script, func_name)
+        body = ast.parse(source).body
+    if (
+        len(body) != 1
+        or not isinstance(body[0], _Function)
+        or body[0].name != reference.name
+    ):
+        raise ValueError(f"Expected a single definition of {reference.name}")
 
-    merged = script[:pos] + renamed + "\n\n" + script[pos:]
-    lines = merged.split("\n")
-    imports, rest = [], []
-    in_imports = True
-    for line in lines:
-        s = line.strip()
-        if in_imports and (
-            s.startswith("import ")
-            or s.startswith("from ")
-            or s.startswith("#")
-            or s == ""
-        ):
-            imports.append(line)
-        else:
-            in_imports = False
-            rest.append(line)
-    return "\n".join(imports) + "\n\n" + "\n".join(rest)
+    candidate = body[0]
+    new_name = f"{candidate.name}_new_implementation"
+    if owner:
+        _bind_method(candidate, reference, owner, new_name)
+        implementation = ast.unparse(candidate)
+    else:
+        # A closure keeps recursive calls and aliases bound to the candidate.
+        # Python handles local shadowing without rewriting names in nested scopes.
+        factory = f"_build_{new_name}"
+        implementation = (
+            f"def {factory}():\n"
+            f"{textwrap.indent(ast.unparse(candidate), '    ')}\n"
+            f"    return {candidate.name}\n"
+            f"{new_name} = {factory}()\n"
+            f"del {factory}"
+        )
+
+    # Keep the reference and tests intact, including imports and helper definitions.
+    lines = eval_script.splitlines(keepends=True)
+    prefix = lines[reference.lineno - 1][: reference.col_offset]
+    implementation = textwrap.indent(implementation, prefix)
+    lines.insert(reference.end_lineno or reference.lineno, f"\n{implementation}\n\n")
+    return "".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -220,12 +234,21 @@ def evaluate_instance(
         )
         return {"instance_id": instance_id, "success": False, "reason": reason}
 
-    test_content = construct_test_file(gen_func, eval_script, func_name)
+    try:
+        test_content = construct_test_file(gen_func, eval_script, func_name)
+    except (SyntaxError, ValueError, RecursionError):
+        return {"instance_id": instance_id, "success": False, "reason": "test_failed"}
+
+    # A clean process exit alone does not mean that the comparisons finished.
+    marker = uuid.uuid4().hex
+    test_content += f"\nimport builtins\nbuiltins.print({marker!r}, flush=True)\n"
 
     if container_id:
         result = run_test_in_container(test_content, container_id, timeout)
     else:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py", encoding="utf-8", delete=False
+        ) as f:
             f.write(test_content)
             tmp = f.name
         try:
@@ -242,10 +265,11 @@ def evaluate_instance(
         finally:
             Path(tmp).unlink(missing_ok=True)
 
+    success = result["success"] and result["output"].rstrip().endswith(marker)
     return {
         "instance_id": instance_id,
-        "success": result["success"],
-        "reason": "passed" if result["success"] else "test_failed",
+        "success": success,
+        "reason": "passed" if success else "test_failed",
     }
 
 
