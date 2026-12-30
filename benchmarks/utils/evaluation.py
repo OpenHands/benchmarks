@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 from tqdm import tqdm
 
 from benchmarks.utils.acp import is_acp_agent
+from benchmarks.utils.agent_context import capture_public_skills
 from benchmarks.utils.constants import OUTPUT_FILENAME
 from benchmarks.utils.critics import get_completed_instances
 from benchmarks.utils.failure_classifier import FailureCategory, classify_failure
@@ -44,6 +45,7 @@ from benchmarks.utils.models import (
     EvalInstanceID,
     EvalMetadata,
     EvalOutput,
+    PublicSkillSet,
     RemoteRuntimeAllocation,
 )
 from openhands.sdk import (
@@ -115,6 +117,7 @@ class PendingInstance:
     datapoint_id: UUID | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
     start_time: float | None = None  # Set when worker thread begins executing
+    public_skill_sets: list[PublicSkillSet] = field(default_factory=list)
 
 
 OnResult = Callable[[EvalInstance, EvalOutput], None]
@@ -158,6 +161,8 @@ class Evaluation(ABC, BaseModel):
     def model_post_init(self, __context) -> None:
         """Stamp openhands_sdk_version on self.metadata and persist metadata.json."""
         self.metadata.openhands_sdk_version = openhands_sdk_version
+        # Never inherit another run's observations from input metadata.
+        self.metadata.public_skill_sets = None
         self._save_metadata()
 
     def _save_metadata(self) -> None:
@@ -685,12 +690,15 @@ class Evaluation(ABC, BaseModel):
 
         # Aggregate results from all attempts
         logger.info("Aggregating results from all attempts")
-        aggregate_results(
+        skill_sets = aggregate_results(
             output_dir=self.metadata.eval_output_dir,
             n_critic_runs=self.metadata.n_critic_runs,
             critic=self.metadata.critic,
             final_output_file="output.jsonl",
         )
+        if skill_sets:
+            self.metadata.public_skill_sets = skill_sets
+            self._save_metadata()
 
         logger.info(
             f"Evaluation complete: {total_instances} total instances, "
@@ -749,8 +757,12 @@ class Evaluation(ABC, BaseModel):
                         lmnr_datapoint_id=datapoint_id,
                     )
 
-                # Run the sync processing function in a thread
-                return await asyncio.to_thread(_thread_wrapper)
+                # to_thread copies this task's context into the worker. A timed-out
+                # thread can finish later without writing into another instance.
+                with capture_public_skills(
+                    pending_info.public_skill_sets if pending_info else []
+                ):
+                    return await asyncio.to_thread(_thread_wrapper)
 
         # Create all tasks
         tasks: list[asyncio.Task] = []
@@ -776,6 +788,24 @@ class Evaluation(ABC, BaseModel):
                 task=task,
             )
 
+        def attach_metadata(out: EvalOutput, info: PendingInstance | None) -> None:
+            # Some harnesses pass through their own metadata. Do not mutate a
+            # shared object, or retain a list still owned by a timed-out worker.
+            if out.metadata is None or out.metadata is self.metadata:
+                out.metadata = self.metadata.model_copy(deep=True)
+            else:
+                out.metadata = out.metadata.model_copy()
+            out.metadata.public_skill_sets = (
+                info.public_skill_sets.copy()
+                if info and info.public_skill_sets
+                else None
+            )
+            if self.metadata.lmnr is not None:
+                out.metadata.lmnr = LaminarEvalMetadata(
+                    eval_id=self.metadata.lmnr.eval_id,
+                    datapoint_id=info.datapoint_id if info else None,
+                )
+
         # Process tasks as they complete with timeout checking
         pending: set[asyncio.Task] = set(tasks)
 
@@ -794,16 +824,7 @@ class Evaluation(ABC, BaseModel):
                 try:
                     instance, out = task.result()
 
-                    # Add Laminar metadata to EvalOutput
-                    if out.metadata is None:
-                        out.metadata = self.metadata.model_copy(deep=True)
-                    out.metadata.lmnr = LaminarEvalMetadata(
-                        eval_id=self.metadata.lmnr.eval_id,
-                        datapoint_id=(
-                            pending_info.datapoint_id if pending_info else None
-                        ),
-                    )
-
+                    attach_metadata(out, pending_info)
                     await on_result(instance, out)
                     attempt_outputs.append(out)
                 except asyncio.CancelledError:
@@ -820,13 +841,7 @@ class Evaluation(ABC, BaseModel):
                         error_output = self._create_error_output(
                             pending_info.instance, e, attempt
                         )
-                        if error_output.metadata is None:
-                            error_output.metadata = self.metadata.model_copy(deep=True)
-                        if self.metadata.lmnr is not None:
-                            error_output.metadata.lmnr = LaminarEvalMetadata(
-                                eval_id=self.metadata.lmnr.eval_id,
-                                datapoint_id=pending_info.datapoint_id,
-                            )
+                        attach_metadata(error_output, pending_info)
                         await on_result(pending_info.instance, error_output)
                         attempt_outputs.append(error_output)
 
@@ -859,13 +874,7 @@ class Evaluation(ABC, BaseModel):
                         ),
                         attempt,
                     )
-                    if error_output.metadata is None:
-                        error_output.metadata = self.metadata.model_copy(deep=True)
-                    if self.metadata.lmnr is not None:
-                        error_output.metadata.lmnr = LaminarEvalMetadata(
-                            eval_id=self.metadata.lmnr.eval_id,
-                            datapoint_id=pending_info.datapoint_id,
-                        )
+                    attach_metadata(error_output, pending_info)
                     await on_result(inst, error_output)
                     attempt_outputs.append(error_output)
                 # Cancel the task (the thread will continue but result is discarded)

@@ -17,6 +17,14 @@ logger = get_logger(__name__)
 ToolPresetType = Literal["default", "gemini", "gpt5", "planning"]
 
 
+class PublicSkillSet(BaseModel, frozen=True):
+    """Public skills observed at context creation, without their bodies or paths."""
+
+    extensions_ref: str
+    names: tuple[str, ...]
+    content_sha256: str
+
+
 class EvalMetadata(BaseModel):
     llm: LLM
     dataset: str
@@ -133,6 +141,15 @@ class EvalMetadata(BaseModel):
             "(e.g. push-to-index) reads this to populate the index repo's "
             "agent_version field for default-agent runs without needing the "
             "operator to type it as a workflow input."
+        ),
+    )
+    public_skill_sets: list[PublicSkillSet] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Distinct public skill sets observed in this instance attempt, "
+            "or across the attempt files for run-level metadata. Absent if "
+            "the public skill loader was never called or provenance is unknown."
         ),
     )
     acp_agent_name: str | None = Field(
