@@ -40,7 +40,7 @@ You are a collaborative software engineering partner focused on maintaining high
 - See [CONTRIBUTING.md](./CONTRIBUTING.md) for benchmark conventions and contribution guidelines
 
 # Project Structure
-- `benchmarks/swe_bench/` - SWE-Bench evaluation (code generation on GitHub issues)
+- `benchmarks/swebench/` - SWE-Bench evaluation (code generation on GitHub issues)
 - `benchmarks/gaia/` - GAIA evaluation (general AI assistant tasks)
 - `benchmarks/utils/` - Shared utilities (patch handling, etc.)
 - `vendor/agent-sdk/` - Git submodule for OpenHands Agent SDK
